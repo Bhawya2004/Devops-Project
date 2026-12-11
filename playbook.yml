@@ -1,0 +1,99 @@
+- name: Configure web servers
+  hosts: web
+  become: yes
+  tasks:
+    - name: Install Nginx
+      apt:
+        name: nginx
+        state: present
+        update_cache: yes
+
+    - name: Create web page showing the server's own name
+      copy:
+        dest: /var/www/html/index.html
+        content: |
+          <h1 style="font-family:sans-serif">Hello from {{ inventory_hostname }}</h1>
+
+    - name: Start and enable Nginx
+      service:
+        name: nginx
+        state: started
+        enabled: yes
+
+- name: Configure Nagios monitoring server
+  hosts: nagios
+  become: yes
+  tasks:
+    - name: Install Nagios and Apache
+      apt:
+        name: [nagios4, monitoring-plugins, apache2, apache2-utils, libapache2-mod-php]
+        state: present
+        update_cache: yes
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+
+    - name: Tell Nagios which web servers to monitor
+      template:
+        src: webservers.cfg.j2
+        dest: /etc/nagios4/conf.d/webservers.cfg
+      notify: restart nagios
+
+    - name: Create web login (nagiosadmin / admin123)
+      shell: |
+        HASH=$(printf 'nagiosadmin:Nagios4:admin123' | md5sum | cut -d' ' -f1)
+        echo "nagiosadmin:Nagios4:$HASH" > /etc/nagios4/htdigest.users
+        chmod 644 /etc/nagios4/htdigest.users
+
+    - name: Enable CGI authentication for nagiosadmin
+      lineinfile:
+        path: /etc/nagios4/cgi.cfg
+        regexp: '^use_authentication='
+        line: 'use_authentication=1'
+      notify: restart nagios
+
+    - name: Configure Apache Digest authentication for external access
+      copy:
+        dest: /etc/apache2/conf-available/nagios4-cgi.conf
+        follow: yes
+        content: |
+          ScriptAlias /cgi-bin/nagios4 /usr/lib/cgi-bin/nagios4
+          ScriptAlias /nagios4/cgi-bin /usr/lib/cgi-bin/nagios4
+          Alias /nagios4/stylesheets /etc/nagios4/stylesheets
+          Alias /nagios4 /usr/share/nagios4/htdocs
+
+          <DirectoryMatch (/usr/share/nagios4/htdocs|/usr/lib/cgi-bin/nagios4|/etc/nagios4/stylesheets)>
+              Options FollowSymLinks
+              DirectoryIndex index.php index.html
+              AllowOverride AuthConfig
+              AuthDigestDomain "/nagios4 /cgi-bin/nagios4 /nagios4/cgi-bin"
+              AuthDigestProvider file
+              AuthUserFile "/etc/nagios4/htdigest.users"
+              AuthGroupFile "/etc/group"
+              AuthName "Nagios4"
+              AuthType Digest
+              Require valid-user
+          </DirectoryMatch>
+
+          <Directory /usr/share/nagios4/htdocs>
+              Options +ExecCGI
+          </Directory>
+      notify: restart apache
+
+    - name: Ensure nagios4-cgi Apache config is enabled
+      command: a2enconf nagios4-cgi
+      args:
+        creates: /etc/apache2/conf-enabled/nagios4-cgi.conf
+      notify: restart apache
+
+    - name: Enable Apache modules
+      apache2_module:
+        name: "{{ item }}"
+        state: present
+      loop: [cgi, auth_digest, authz_groupfile]
+      notify: restart apache
+
+  handlers:
+    - name: restart nagios
+      service: { name: nagios4, state: restarted, enabled: yes }
+    - name: restart apache
+      service: { name: apache2, state: restarted, enabled: yes }
